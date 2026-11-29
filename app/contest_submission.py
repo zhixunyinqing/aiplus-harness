@@ -6,8 +6,9 @@ from baselines.model import Model, checkpoint_digest
 from baselines.predict import predict as run_predict
 from contestlib.decision import build_messages, parse_decision
 from contestlib.drift import compare_stats, dataset_stats
+from contestlib.memory import load as load_memory, update as update_memory, historical_rates
 from contestlib.runner import metric_value, train_candidate
-from contestlib.state import load_records, save_state
+from contestlib.state import load_state, save_state
 
 PREDICT_ARGV = ["python3", "/app/harness.py", "predict"]
 METRIC = {"A": ("macro_f1", "higher"), "B": ("rmse", "lower"), "C": ("rmse", "lower")}
@@ -40,7 +41,8 @@ def train(rnd):
     task = rnd.task["task"]
     metric, direction = METRIC.get(key, ("macro_f1", "higher"))
 
-    records = load_records(rnd, work)
+    records, memory_path = load_state(rnd, work)
+    memory = load_memory(memory_path)
     parent = work / "parent.npz"
     shutil.copyfile(_parent_path(rnd), parent)
     parent_sha = checkpoint_digest(parent)
@@ -55,23 +57,29 @@ def train(rnd):
     messages = build_messages(key, task, metric, direction, records, drift, rnd.round_index - 1)
     reply = rnd.model(messages, max_tokens=min(400, rnd.max_output_tokens), temperature=0.2)
     decision = parse_decision(reply.text, key, "第 %d 轮：沿用父模型并小步微调。" % rnd.round_index)
+    # The score includes CPU time, recovery and historical retention.
+    # The model proposes the step; the harness bounds resource use.
+    decision["epochs"] = min(decision["epochs"], 4 if key == "A" else 3)
+    decision["learning_rate"] = min(decision["learning_rate"], .001 if key == "A" else .0005)
 
     failure = None
     try:
         output, report, used, attempts = train_candidate(
             key, train_path, validation_path, parent, decision, work,
-            rnd.round_index, metric)
+            rnd.round_index, metric, rehearsal=memory)
         before = report["validation_before"].get(metric)
         after = metric_value(report, metric)
+        rates = historical_rates(model, Model.load(output / "checkpoint.npz"), memory, metric, direction)
     except Exception as exc:
         failure = type(exc).__name__
         output, attempts = None, []
+        rates = []
         before = after = parent_value(records, metric)
         used = {"epochs": 0, "learning_rate": 0.0,
                 "hypothesis": decision["hypothesis"],
                 "change_summary": "本轮训练异常（%s），保留父产物以完成轮次。" % failure,
                 "reason": "%s 训练异常，按稳健策略不推进状态链。" % decision["reason"]}
-    keep_parent = output is None or not improved(before, after, direction)
+    keep_parent = output is None or not improved(before, after, direction) or any(rate < .95 for rate in rates)
     record = {
         "round": rnd.round_index,
         "metric": metric,
@@ -80,6 +88,7 @@ def train(rnd):
         "before": before,
         "after": after,
         "attempts": attempts,
+        "historical_retention": rates,
         "hypothesis": used["hypothesis"],
         "change_summary": used["change_summary"],
         "reason": used["reason"],
@@ -91,6 +100,7 @@ def train(rnd):
     }
     configuration = {"epochs": used["epochs"], "learning_rate": used["learning_rate"],
                      "seed": seed, "drift": drift, "attempts": attempts,
+                     "historical_retention": rates,
                      "resumed_from_parent": True, "parent_checkpoint_sha256": parent_sha,
                      "failure": failure}
     submitted = None if output is None else rnd.submit_candidate(
@@ -107,11 +117,16 @@ def train(rnd):
         keep_parent = True
         record["selected"] = "parent"
     state_checkpoint = parent if keep_parent else output / "checkpoint.npz"
-    save_state(rnd, work, state_checkpoint, records + [record])
+    new_memory = work / "public_memory.npz"
+    try:
+        update_memory(memory, train_path, validation_path, model, new_memory)
+    except Exception:
+        new_memory = memory_path
+    save_state(rnd, work, state_checkpoint, records + [record], new_memory)
     history_ids = [item["id"] for item in rnd.history()]
     summary = "%s %s -> %s；漂移=%s" % (metric, before, after, "是" if drift.get("drift") else "否")
     if keep_parent and output is not None:
-        summary += "；候选未优于父模型，保留父产物"
+        summary += "；候选未满足当前提升或历史保持率，保留父产物"
     elif output is None:
         summary += "；保留父产物"
     rnd.finish(

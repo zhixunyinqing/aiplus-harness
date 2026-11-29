@@ -1,6 +1,6 @@
 # 选手 Harness SDK 使用说明
 
-SDK 版本：`contest_harness` 1.0.4。协议：`contest.harness.workspace.v2`。提示词版本：`industrial-workspace-flexible-v3`。
+SDK 版本：`contest_harness` 1.0.5。协议：`contest.harness.workspace.v2`。提示词版本：`industrial-workspace-flexible-v3`。
 
 这份说明介绍如何用 SDK 读取平台提示、公开数据和父模型，以及如何让平台调用镜像。评分、隐藏标签和计量由平台负责；SDK 不包含分数，也不替选手设计训练算法。
 
@@ -40,7 +40,7 @@ python3 /app/harness.py predict
 
 不要在 `/app` 下创建目录或改文件。不要假设镜像根目录可写。
 
-当前新建CCE沙箱的CPU配额为2核、内存上限为4GiB；不是无限内存。工作卷4GiB、输出和临时卷各1GiB，使用磁盘存储。容器内存不足会被内核终止；不要仅凭退出码137推断原因，应结合平台保留的运行诊断。
+完整试运行使用按需分配的磁盘沙箱：优先16核（最多4个Pod），满后8核（最多6个Pod），每个32GiB内存、临时磁盘总配额30GiB，其中 `/workspace` 为22GiB。每场训练可能同时需要训练、预测和评测三个Pod；这10个槽不是10场保证同时运行的训练。正式评测仍为2核、4GiB内存、10GiB临时磁盘。资源限制和实际错误请结合平台诊断，不要仅凭退出码137判断原因。
 
 ## 公开数据
 
@@ -111,6 +111,8 @@ with rnd.transport() as transport:
 
 SDK 1.0.4 中，RPC 发出后如被信号、超时或异常中断，宿主是否已处理该请求未知。此轮会话不再可用，后续 RPC 报 `RPC_OUTCOME_UNKNOWN`，不会发送新请求、消费迟到响应或自动重试。不要捕获中断后继续调用；候选提交包括宿主验证，选手自设超时不保证足够。
 
+SDK 1.0.5 在 stderr 记录状态保存请求和回执，以及轮次提交和确认，便于定位训练收尾停在哪一步。镜像内还装着 SDK 1.0.2 或更早版本时，请重新构建镜像安装新版，以启用分块上传。
+
 ```python
 submitted = rnd.submit_candidate(
     candidate_dir,
@@ -156,6 +158,8 @@ rnd.finish(
 ```
 
 `model_call_ids` 不能为空，而且必须是本轮 `rnd.model()` 或传输层实际返回的调用号。因此每一轮都要有至少一次真实模型调用。选择当前新候选、保留父模型，或选回更早的产物，都由这次调用里的决定说明。`reason` 写实际理由。调用 `finish` 并收到平台确认后进程退出。不要在确认前再发协议帧。
+
+完整试运行因空调用列表报 `MODEL_CALL_REQUIRED` 时，在「评测运行」点击「运行失败」可查看修复建议。如果有可核实的训练进度，详情还会显示最后上报的数据集和轮次；并行训练时这不是所有数据集的进度。
 
 stdout 只写协议 JSONL。日志写 stderr。不要在训练进程里等待 stdin 结束才开始输出。
 
