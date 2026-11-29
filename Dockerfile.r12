@@ -1,0 +1,7 @@
+FROM aiplus-harness:r11
+USER root
+COPY app /app
+COPY sdk/contest_harness /app/contest_harness
+ENV PYTHONDONTWRITEBYTECODE=1
+RUN chmod -R a-w /app
+CMD ["python3", "/app/harness.py", "describe"]
