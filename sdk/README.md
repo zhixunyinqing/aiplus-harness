@@ -1,6 +1,6 @@
 # contest_harness
 
-选手侧 SDK，版本 1.0.4，使用 `contest.harness.workspace.v2` 协议并要求支持分块上传的新宿主。SDK 推荐在镜像中提供以下固定入口：
+选手侧 SDK，版本 1.0.5，使用 `contest.harness.workspace.v2` 协议并要求支持分块上传的新宿主。SDK 推荐在镜像中提供以下固定入口：
 
 ```sh
 python3 /app/harness.py describe
