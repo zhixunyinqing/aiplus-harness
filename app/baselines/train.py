@@ -38,7 +38,8 @@ def metrics(model, data):
 
 
 def train_run(profile, train_path, validation_path, output, *, resume=None, epochs=None,
-              learning_rate=None, batch_size=None, seed=None, stage_id="baseline", label_provenance=None):
+              learning_rate=None, batch_size=None, seed=None, stage_id="baseline", label_provenance=None,
+              rehearsal=None):
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise ValueError("output must be a new directory; previous rounds are never overwritten")
@@ -62,8 +63,10 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
             raise ValueError("label provenance requires status=draft|approved and a nonempty method")
         provenance = {"sha256": sha256(raw), "declared_status": declared["status"], "method": declared["method"]}
     classes = config.get("classes", [])
+    data_started = time.monotonic()
     train = read_dataset(train_path, config["task"], classes)
     validation = read_dataset(validation_path, config["task"], classes, train["paths"])
+    data_seconds = time.monotonic() - data_started
     if set(train["ids"]) & set(validation["ids"]):
         raise ValueError("training and validation sample IDs overlap")
     parent = checkpoint_digest(resume) if resume else None
@@ -95,14 +98,28 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
     initial_steps, initial_epochs = model.meta["steps"], model.meta["epochs"]
     validation_before = metrics(model, validation)
     started = time.monotonic()
-    records = []
-    for _ in range(count):
-        loss = model.fit(train["x"], train["y"], 1)[0]
-        records.append({"epoch": model.meta["epochs"], "step": model.meta["steps"], "loss": loss,
-                        "validation": metrics(model, validation)})
+    fit_x, fit_y = train["x"], train["y"]
+    replay_rows = 0
+    if rehearsal is not None and str(rehearsal['train_sha']) != train['sha256']:
+        # Previous phases' public training samples remain training data.
+        # Cap at one old row per five current rows to favor current adaptation.
+        old_x, old_y = rehearsal['tx'], rehearsal['ty']
+        cap = min(len(old_y), max(1, len(fit_y) // 5), 384)
+        old_x, old_y = old_x[:cap], old_y[:cap]
+        if old_x.ndim != 2 or old_x.shape[1] != fit_x.shape[1]:
+            raise ValueError('rehearsal feature schema mismatch')
+        fit_x = np.concatenate((fit_x, old_x))
+        fit_y = np.concatenate((fit_y, old_y))
+        replay_rows = cap
+    losses = model.fit(fit_x, fit_y, count)
     duration = time.monotonic() - started
+    steps_per_epoch = (len(fit_y) + model.meta["batch_size"] - 1) // model.meta["batch_size"]
+    records = [{"epoch": initial_epochs + index + 1,
+                "step": initial_steps + (index + 1) * steps_per_epoch,
+                "loss": loss} for index, loss in enumerate(losses)]
     if not records:
         raise ValueError("at least one training epoch is required")
+    validation_after = metrics(model, validation)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".baseline-", dir=output.parent) as temporary:
         staging = Path(temporary) / "result"
@@ -114,12 +131,14 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
                   "numpy_version": np.__version__, "python_version": platform.python_version(), "machine": platform.machine(), "stage_id": stage_id, "seed": model.meta["seed"],
                   "parameter_count": model.meta["parameter_count"], "input_features": len(model.meta["paths"]),
                   "train_rows": len(train["ids"]), "validation_rows": len(validation["ids"]),
+                  "rehearsal_rows": replay_rows,
                   "train_sha256": train["sha256"], "validation_sha256": validation["sha256"],
                   "profile_sha256": sha256(config_raw), "parent_checkpoint_sha256": parent,
                   "checkpoint_sha256": checkpoint_digest(checkpoint), "initial_steps": initial_steps,
                   "initial_epochs": initial_epochs, "final_steps": model.meta["steps"], "final_epochs": model.meta["epochs"],
-                  "training_seconds": duration, "learning_rate": model.meta["learning_rate"], "batch_size": model.meta["batch_size"],
-                  "validation_before": validation_before, "validation_after": records[-1]["validation"],
+                  "training_seconds": duration, "data_seconds": data_seconds,
+                  "learning_rate": model.meta["learning_rate"], "batch_size": model.meta["batch_size"],
+                  "validation_before": validation_before, "validation_after": validation_after,
                   "configuration": {"hidden": model.meta["hidden"], "activation": "tanh", "optimizer": "Adam",
                       "adam_beta1": .9, "adam_beta2": .999, "adam_epsilon": 1e-8, "gradient_clip_norm": 5.0,
                       "feature_clip": [-10.0, 10.0], "normalization": "initial_training_mean_std",
