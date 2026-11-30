@@ -2,12 +2,14 @@ import os
 import shutil
 from pathlib import Path
 
+from baselines.data import read_dataset
 from baselines.model import Model, checkpoint_digest
 from baselines.predict import predict as run_predict
 from contestlib.decision import build_messages, parse_decision
 from contestlib.drift import compare_stats, dataset_stats
+from contestlib.memory import load as load_memory, update as update_memory
 from contestlib.runner import metric_value, train_candidate
-from contestlib.state import load_records, save_state
+from contestlib.state import load_state, save_state
 
 PREDICT_ARGV = ["python3", "/app/harness.py", "predict"]
 METRIC = {"A": ("macro_f1", "higher"), "B": ("rmse", "lower"), "C": ("rmse", "lower")}
@@ -40,14 +42,19 @@ def train(rnd):
     task = rnd.task["task"]
     metric, direction = METRIC.get(key, ("macro_f1", "higher"))
 
-    records = load_records(rnd, work)
+    records, memory_path = load_state(rnd, work)
+    memory = load_memory(memory_path) if key == "C" else None
     parent = work / "parent.npz"
     shutil.copyfile(_parent_path(rnd), parent)
     parent_sha = checkpoint_digest(parent)
     model = Model.load(parent)
     classes, seed = model.meta["classes"], int(model.meta["seed"])
+    public_data = None
     try:
-        stats = dataset_stats(train_path, task, classes)
+        train_data = read_dataset(train_path, task, classes, model.meta["paths"])
+        validation_data = read_dataset(validation_path, task, classes, train_data["paths"])
+        public_data = train_data, validation_data
+        stats = dataset_stats(train_path, task, classes, data=public_data[0])
         drift = compare_stats(stats, records[-1].get("stats") if records else None, task)
     except Exception as exc:
         stats = {}
@@ -60,7 +67,7 @@ def train(rnd):
     try:
         output, report, used, attempts = train_candidate(
             key, train_path, validation_path, parent, decision, work,
-            rnd.round_index, metric)
+            rnd.round_index, metric, rehearsal=memory, public_data=public_data)
         before = report["validation_before"].get(metric)
         after = metric_value(report, metric)
     except Exception as exc:
@@ -80,6 +87,7 @@ def train(rnd):
         "before": before,
         "after": after,
         "attempts": attempts,
+        "rehearsal_rows": None if output is None else report.get("rehearsal_rows"),
         "hypothesis": used["hypothesis"],
         "change_summary": used["change_summary"],
         "reason": used["reason"],
@@ -107,7 +115,15 @@ def train(rnd):
         keep_parent = True
         record["selected"] = "parent"
     state_checkpoint = parent if keep_parent else output / "checkpoint.npz"
-    save_state(rnd, work, state_checkpoint, records + [record])
+    new_memory = memory_path
+    if memory is not None:
+        target = work / "public_memory.npz"
+        try:
+            update_memory(memory, train_path, model, target, public_data=public_data)
+            new_memory = target
+        except Exception:
+            new_memory = memory_path
+    save_state(rnd, work, state_checkpoint, records + [record], new_memory)
     history_ids = [item["id"] for item in rnd.history()]
     summary = "%s %s -> %s；漂移=%s" % (metric, before, after, "是" if drift.get("drift") else "否")
     if keep_parent and output is not None:
