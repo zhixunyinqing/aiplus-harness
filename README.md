@@ -1,7 +1,8 @@
 # aiplus-harness
 
-"智训引擎"工业模型自进化赛题的 Harness 方案。镜像内提供 `describe` / `train` / `predict`
-三个固定入口，在授权预算内对 CPU 工业模型做多轮续训、验证与产物选择。
+"智训引擎"工业模型自进化赛题的 Harness 方案（最终版 R16）。镜像内提供
+`describe` / `train` / `predict` 三个固定入口，在授权预算内对 CPU 工业模型做多轮续训、
+验证与产物选择。
 
 ## 目录
 
@@ -10,43 +11,39 @@ app/
   harness.py               固定入口（describe / train / predict）
   contest_submission.py    平台回调：一轮训练 + 提交候选 + 预测
   contestlib/
-    decision.py            组织上下文、解析模型返回的 JSON 决策
-    runner.py              safe_train：主方案 + 回退方案，择优
+    decision.py            组织上下文、解析平台模型返回的 JSON 决策
+    runner.py              单次续训：用本轮决策真实训练并评测
+    memory.py              C 跨阶段公开训练样本回放（只存公开训练数据）
     drift.py               训练/验证分布漂移统计
-    state.py               跨轮 records 与检查点状态读写
+    state.py               跨轮 records、检查点与回放缓存读写
   baselines/               父模型定义、数据读取、训练与预测实现
 sdk/                       contest_harness SDK 1.0.4（构建镜像时安装）
-Dockerfile                 平台镜像构建文件
 Dockerfile.rebuild         基于已验收镜像覆盖 /app 的增量构建文件
 tools/                     SwanLab 记录、PyTRIO 评测、SFT 数据构造与训练脚本
 experiments/               试运行记录与微调日志（finetune-log.md）
 local_check.py             本地回环自检（A/B/C、桩模型或 PyTRIO 真模型）
 ```
 
-## 方案要点
+## 方案要点（R16）
 
-1. 每轮从父检查点续训，不重跑全量初始化。
-2. 决策来自平台模型：每轮把历史指标、漂移状态交给 `rnd.model()`，得到
-   `epochs` / `learning_rate` 与假设说明；JSON 解析失败时回退到保守默认值。
-3. 数据集策略：A 预算 10 / epochs 下限 2；B 前 3 次采纳固定 5 轮 / 0.0005，
-   之后停训保留父产物；C 预算 1 / 下限 2。
-4. `safe_train`（A/C）先跑主方案，未超过父模型时自动减半 epochs 和学习率再跑一次，
-   两次都不优于父模型则保留父产物，避免回退。
-5. 训练异常时保留父产物并正常结束轮次；平台测量值才是唯一分数来源，
-   选择理由写入 `finish`。
+1. 每轮把数据集、指标方向、历史 before/after、尝试记录与漂移摘要发给平台模型，
+   得到唯一的 `epochs` / `learning_rate` 与说明；用该配置从父检查点真实续训一次，
+   候选验证值优于父产物时推进，否则保留父产物。不设 epochs 下限、不多组搜索、
+   不逐 epoch 选点、不覆盖模型输出。
+2. A/B 路径与试运行 #11 完全一致；R16 只在 C 增加训练侧处理：
+   训练结束后用训练集按工况拟合带岭正则的输出残差（6 个工况、258 个系数），
+   公开训练集跨阶段变化时混入最多 8,192 条历史公开训练样本；
+   每轮训练/验证数据只解析一次并复用。回放缓存只保存公开训练样本。
+3. 训练异常时保留父产物并正常 `finish`；平台测量值才是唯一分数来源，
+   选择理由写入 `finish` 与 `records.json`。
 
 ## 构建镜像
 
 ```sh
 # 从已验收的 aiplus-harness:0.1 派生，只覆盖 /app
-docker build -f Dockerfile.rebuild -t aiplus-harness:r7 .
-docker run --rm aiplus-harness:r7      # 输出 describe JSON
-```
-
-平台通过 `/image-archives` 接收 `docker save` 导出的单个 Linux/amd64 未压缩 tar：
-
-```sh
-docker save -o harness-r7.tar aiplus-harness:r7
+docker build -f Dockerfile.rebuild --platform linux/amd64 -t aiplus-harness:r16 .
+docker run --rm aiplus-harness:r16     # 输出一行 describe JSON
+docker save -o harness-r16.tar aiplus-harness:r16
 ```
 
 ## 本地校验
@@ -61,23 +58,23 @@ python local_check.py C 2 "<绝对路径>/数据包C_extracted"
 LOCAL_MODEL=pytrio python local_check.py A 1   # 用真实 Qwen 驱动
 ```
 
-关键检查项：`describe` 输出一行 JSON、每轮至少一次真实模型调用、候选目录只含普通文件。
+## 已核对的指标
 
-## 实验记录
-
-```sh
-pip install swanlab
-swanlab login
-python tools/log_swanlab.py --dataset B --records <state_out/records.json> --model <基础模型名>
-```
-
-R7 试运行结果：A Macro F1 0.8800；B RMSE 679.36（与 R6 逐位相同）；
-C RMSE 56.58；CPU 合计 3,313.50s；Token 44,451。正式提交镜像为 r7。
+- A / B：R16 与试运行 #11 在同一父检查点与配置下验证指标、checkpoint SHA 逐位相同。
+  试运行 #11 隐藏结果：A Accuracy 0.885796 / Macro F1 0.880521（第 10 轮产物）；
+  B MAE 226.29045 / RMSE 318.692078（第 9 轮产物）。
+- C：公开验证 RMSE 52.8686 → 49.3807（R11 同配置 51.8762），残差 6 工况 / 258 系数；
+  容器内（Python 3.12 / numpy 1.26.4）与本地结果一致。最终隐藏指标以试运行 #16 报告为准。
 
 ## 提交信息
 
-- 模型类型：平台白名单基础模型 Qwen/Qwen3.8-27B（二次确认）
+- 镜像：`harness-r16.tar`（65,977,856 字节），镜像 ID
+  `sha256:1ffca142f36ca344f643ecb546634b2a35d9b904b4a9a99e84d586bcb5b1ecbf`，
+  SHA-256 `2e3d7084bb67325d1c1adb2f0e0c9fca075f0aae01c1e9ebcb4124bd7e6643a2`
+- 源码：https://github.com/zhixunyinqing/aiplus-harness（master，R16 提交）
 - 实验记录：https://swanlab.cn/@1839229675/aiplus-harness
-- 镜像：`docker save` 归档，在平台 "Harness 镜像" 页上传并选为就绪
-- 源码：本仓库
-- 文档：`docs/作品文档.md`
+  （运行记录 https://swanlab.cn/@1839229675/aiplus-harness/runs/efhtxlik）
+- 文档：`docs/作品文档.pdf`、`docs/系统运行说明.pdf`（源文件为同名 .md）
+
+历史材料（r12/r15 试验及构建说明）保留在 `docs/r12-model.md`、`BUILD.md` 与
+`Dockerfile.r12` 中，仅作过程记录；最终提交以 R16 镜像与源码为准。
