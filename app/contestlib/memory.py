@@ -30,14 +30,23 @@ def sample(x, y, limit, classification):
 
 def current(path, task, classes, paths):
     data = read_dataset(path, task, classes, paths)
-    x, y = sample(data['x'], data['y'], 128, task == 'classification')
+    return summarize(data, task)
+
+
+def summarize(data, task, limit=128):
+    x, y = sample(data['x'], data['y'], limit, task == 'classification')
     return x, y, data['sha256']
 
 
-def update(prior, train_path, validation_path, model, output):
+def update(prior, train_path, validation_path, model, output, public_data=None):
     task = model.meta['task']; classes = model.meta['classes']; paths = model.meta['paths']
-    tx, ty, train_sha = current(train_path, task, classes, paths)
-    vx, vy, val_sha = current(validation_path, task, classes, paths)
+    if public_data is None:
+        tx, ty, train_sha = current(train_path, task, classes, paths)
+        vx, vy, val_sha = current(validation_path, task, classes, paths)
+    else:
+        train, validation = public_data
+        tx, ty, train_sha = summarize(train, task, 1536 if model.meta.get("profile") == "C" else 128)
+        vx, vy, val_sha = summarize(validation, task)
     if prior is not None:
         old_train_sha = str(prior['train_sha'])
         old_val_sha = str(prior['val_sha'])
@@ -53,7 +62,7 @@ def update(prior, train_path, validation_path, model, output):
             vx, vy, groups = prior['vx'], prior['vy'], prior['groups']
     else:
         groups = np.zeros(len(vy), dtype=np.int16)
-    tx, ty = sample(tx, ty, MAX_TRAIN, task == 'classification')
+    tx, ty = sample(tx, ty, 6144 if model.meta.get("profile") == "C" else MAX_TRAIN, task == 'classification')
     if len(vy) > MAX_VALIDATION:
         # Give each historical phase equal representation.
         indices = np.concatenate([np.flatnonzero(groups == g)[np.linspace(0, sum(groups == g)-1,
