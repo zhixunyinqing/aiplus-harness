@@ -5,8 +5,9 @@ import numpy as np
 from baselines.data import read_dataset
 
 
-def dataset_stats(path, task, classes):
-    data = read_dataset(path, task, classes)
+def dataset_stats(path, task, classes, data=None):
+    if data is None:
+        data = read_dataset(path, task, classes)
     x = data["x"]
     stats = {
         "rows": int(len(data["ids"])),
