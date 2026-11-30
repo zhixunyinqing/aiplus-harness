@@ -1,6 +1,7 @@
 """Train or continue a CPU baseline from public train/validation JSONL only."""
 import argparse
 from datetime import datetime, timezone
+from copy import deepcopy
 import json
 import os
 import platform
@@ -39,7 +40,7 @@ def metrics(model, data):
 
 def train_run(profile, train_path, validation_path, output, *, resume=None, epochs=None,
               learning_rate=None, batch_size=None, seed=None, stage_id="baseline", label_provenance=None,
-              rehearsal=None):
+              rehearsal=None, public_data=None, select_epoch=None):
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise ValueError("output must be a new directory; previous rounds are never overwritten")
@@ -64,8 +65,11 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
         provenance = {"sha256": sha256(raw), "declared_status": declared["status"], "method": declared["method"]}
     classes = config.get("classes", [])
     data_started = time.monotonic()
-    train = read_dataset(train_path, config["task"], classes)
-    validation = read_dataset(validation_path, config["task"], classes, train["paths"])
+    if public_data is None:
+        train = read_dataset(train_path, config["task"], classes)
+        validation = read_dataset(validation_path, config["task"], classes, train["paths"])
+    else:
+        train, validation = public_data
     data_seconds = time.monotonic() - data_started
     if set(train["ids"]) & set(validation["ids"]):
         raise ValueError("training and validation sample IDs overlap")
@@ -105,13 +109,37 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
         # Cap at one old row per five current rows to favor current adaptation.
         old_x, old_y = rehearsal['tx'], rehearsal['ty']
         cap = min(len(old_y), max(1, len(fit_y) // 5), 384)
-        old_x, old_y = old_x[:cap], old_y[:cap]
+        if config["profile"] == "C":
+            cap = min(8192, max(1, len(fit_y) // 3))
+            chosen = np.random.default_rng(model.meta["seed"]).choice(len(old_y), cap, replace=cap > len(old_y))
+            old_x, old_y = old_x[chosen], old_y[chosen]
+        else:
+            old_x, old_y = old_x[:cap], old_y[:cap]
         if old_x.ndim != 2 or old_x.shape[1] != fit_x.shape[1]:
             raise ValueError('rehearsal feature schema mismatch')
         fit_x = np.concatenate((fit_x, old_x))
         fit_y = np.concatenate((fit_y, old_y))
         replay_rows = cap
-    losses = model.fit(fit_x, fit_y, count)
+    if select_epoch is None:
+        losses = model.fit(fit_x, fit_y, count)
+        validation_after = metrics(model, validation)
+    else:
+        parent_model = deepcopy(model)
+        best = None
+        losses = []
+        for epoch in range(1, count + 1):
+            losses.extend(model.fit(fit_x, fit_y, 1))
+            if config["profile"] == "C":
+                model.fit_sensor_residual(fit_x, fit_y)
+            measured = metrics(model, validation)
+            rank, stop = select_epoch(parent_model, model, epoch, validation_before, measured)
+            if best is None or rank > best[0]:
+                best = (rank, deepcopy(model), measured, epoch)
+            if stop:
+                break
+        _, model, validation_after, selected_epoch = best
+        evaluated_epochs = len(losses)
+        losses = losses[:selected_epoch]
     duration = time.monotonic() - started
     steps_per_epoch = (len(fit_y) + model.meta["batch_size"] - 1) // model.meta["batch_size"]
     records = [{"epoch": initial_epochs + index + 1,
@@ -119,7 +147,6 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
                 "loss": loss} for index, loss in enumerate(losses)]
     if not records:
         raise ValueError("at least one training epoch is required")
-    validation_after = metrics(model, validation)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".baseline-", dir=output.parent) as temporary:
         staging = Path(temporary) / "result"
@@ -146,9 +173,17 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
                       "requested_epochs": count, "classes": model.meta["classes"]},
                   "source_sha256": {name: sha256((ROOT / name).read_bytes()) for name in ("model.py", "data.py", "train.py", "predict.py")},
                   "label_provenance": provenance, "created_at": datetime.now(timezone.utc).isoformat()}
+        if model.meta.get("sensor_residual"):
+            table = model.meta["sensor_residual"]
+            count_extra = sum(len(stats[2]) for stats in table.values())
+            report.update(parameter_count=model.meta["parameter_count"] + count_extra,
+                          residual_coefficients=count_extra,
+                          residual_fit="ridge on training residuals by measured operating setting")
         if bearing_rul:
             report.update(target_unit="minutes", target_origin="remaining_time_from_lifecycle",
                 target_definition="(last_snapshot - current_snapshot) * 1 minute; last observed snapshot has RUL 0")
+        if select_epoch is not None:
+            report.update(evaluated_epochs=evaluated_epochs, selected_epoch=selected_epoch)
         (staging / "training.json").write_text(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
         with (staging / "history.jsonl").open("w") as stream:
             for record in records:
