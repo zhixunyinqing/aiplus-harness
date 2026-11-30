@@ -5,17 +5,23 @@ import sys
 
 try:
     from .model import Model
-    from .data import flatten, json_value
+    from .data import build_schema, extract_values, flatten, json_value
 except ImportError:
     from model import Model
-    from data import flatten, json_value
+    from data import build_schema, extract_values, flatten, json_value
 import numpy as np
 
 
 def predict(model, inputs):
-    paths, values = flatten(inputs)
-    if paths != model.meta["paths"]:
-        raise ValueError("prediction feature schema differs from checkpoint")
+    schema = getattr(model, "_input_schema", None)
+    if schema is None:
+        paths, values = flatten(inputs)
+        if paths != model.meta["paths"]:
+            raise ValueError("prediction feature schema differs from checkpoint")
+        model._input_schema = build_schema(inputs)
+    else:
+        values = []
+        extract_values(inputs, schema, values)
     output = model.predict(np.asarray([values], dtype=np.float64))[0]
     if model.meta["task"] == "regression":
         return {"outputs": {"value": float(output)}}

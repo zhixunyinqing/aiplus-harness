@@ -54,6 +54,43 @@ def flatten(inputs):
     return paths, values
 
 
+def build_schema(value, depth=0):
+    if depth > 16:
+        raise ValueError("input nesting exceeds limit")
+    if isinstance(value, dict):
+        for key in value:
+            if not isinstance(key, str) or re.sub(r"[^a-z0-9]", "", key.lower()) in FORBIDDEN_INPUTS:
+                raise ValueError("target-derived input field is not allowed")
+        keys = sorted(value)
+        return ("dict", keys, [build_schema(value[key], depth + 1) for key in keys])
+    if isinstance(value, list):
+        return ("list", len(value), [build_schema(child, depth + 1) for child in value])
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return ("num",)
+    raise ValueError("model inputs must contain finite numeric features only")
+
+
+def extract_values(value, schema, values):
+    kind = schema[0]
+    if kind == "num":
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            values.append(float(value))
+            return
+        raise ValueError("model inputs must contain finite numeric features only")
+    if kind == "dict":
+        if not isinstance(value, dict) or len(value) != len(schema[1]):
+            raise ValueError("feature schema changed")
+        for key, child in zip(schema[1], schema[2]):
+            if key not in value:
+                raise ValueError("feature schema changed")
+            extract_values(value[key], child, values)
+        return
+    if not isinstance(value, list) or len(value) != schema[1]:
+        raise ValueError("feature schema changed")
+    for index, child in enumerate(schema[2]):
+        extract_values(value[index], child, values)
+
+
 def read_dataset(path, task, classes=None, expected_paths=None):
     path = Path(path)
     if not path.is_file() or path.is_symlink() or path.stat().st_size > MAX_BYTES:
@@ -62,6 +99,7 @@ def read_dataset(path, task, classes=None, expected_paths=None):
     ids, features, targets = [], [], []
     seen = set()
     paths = expected_paths
+    schema = None
     for number, line in enumerate(raw.decode("utf-8").splitlines(), 1):
         if not line.strip():
             continue
@@ -71,11 +109,19 @@ def read_dataset(path, task, classes=None, expected_paths=None):
         identity = row["id"]
         if not isinstance(identity, str) or not identity or identity in seen:
             raise ValueError(f"line {number}: sample IDs must be nonempty and unique")
-        current_paths, values = flatten(row["inputs"])
-        if paths is None:
-            paths = current_paths
-        if current_paths != paths:
-            raise ValueError(f"line {number}: feature schema changed")
+        if schema is None:
+            current_paths, values = flatten(row["inputs"])
+            if paths is None:
+                paths = current_paths
+            if current_paths != paths:
+                raise ValueError(f"line {number}: feature schema changed")
+            schema = build_schema(row["inputs"])
+        else:
+            values = []
+            try:
+                extract_values(row["inputs"], schema, values)
+            except ValueError as exc:
+                raise ValueError(f"line {number}: {exc}") from None
         answer = row["answer"]
         if task == "classification":
             if not isinstance(answer, str) or not classes or answer not in classes:

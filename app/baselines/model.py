@@ -86,6 +86,32 @@ class Model:
         if any(np.any(value < 0) for value in self.second.values()):
             raise ValueError("invalid Adam second moment")
 
+    def fit_sensor_residual(self, x, y):
+        """Fit a regularized correction to the continued MLP within observed settings."""
+        if len(self.meta["paths"]) != 24 or '"settings"' not in self.meta["paths"][21]:
+            return
+        table = dict(self.meta.get("sensor_residual", {}))
+        groups = np.rint(x[:, 21]).astype(int)
+        _, logits = self.forward(self.normalized(x))
+        residual = y - (logits[:, 0] * self.meta["target_scale"] + self.meta["target_mean"])
+        for group in np.unique(groups):
+            mask = groups == group
+            rows = x[mask, :21]
+            if len(rows) < 128:
+                continue
+            mean, scale = rows.mean(axis=0), rows.std(axis=0)
+            scale[scale < 1e-6] = 1
+            design = self.sensor_basis(rows, mean, scale)
+            ridge = (.03 * len(rows)) * np.eye(design.shape[1])
+            coef = np.linalg.solve(design.T @ design + ridge, design.T @ residual[mask])
+            table[str(group)] = [mean.tolist(), scale.tolist(), coef.tolist()]
+        self.meta["sensor_residual"] = table
+
+    @staticmethod
+    def sensor_basis(rows, mean, scale):
+        z = np.clip((rows - mean) / scale, -4, 4)
+        return np.column_stack((np.ones(len(z)), z, z ** 2))
+
     def normalized(self, x):
         if x.ndim != 2 or x.shape[1] != len(self.meta["paths"]) or not np.all(np.isfinite(x)):
             raise ValueError("invalid feature matrix")
@@ -156,7 +182,24 @@ class Model:
             logits -= logits.max(axis=1, keepdims=True)
             result = np.exp(logits)
             return result / result.sum(axis=1, keepdims=True)
-        return np.maximum(0, logits[:, 0] * self.meta["target_scale"] + self.meta["target_mean"])
+        value = logits[:, 0] * self.meta["target_scale"] + self.meta["target_mean"]
+        table = self.meta.get("sensor_residual")
+        if table and len(x) == 1:
+            stats = table.get(str(int(np.rint(x[0, 21]))))
+            if stats is not None:
+                z = np.clip((x[0, :21] - stats[0]) / stats[1], -4, 4)
+                coef = np.asarray(stats[2])
+                correction = coef[0] + z @ coef[1:22] + (z * z) @ coef[22:]
+                value[0] += .8 * np.clip(correction, -self.meta["target_scale"], self.meta["target_scale"])
+        elif table:
+            groups = np.rint(x[:, 21]).astype(int)
+            for group in np.unique(groups):
+                stats = table.get(str(group))
+                if stats is not None:
+                    mask = groups == group
+                    correction = self.sensor_basis(x[mask, :21], *stats[:2]) @ stats[2]
+                    value[mask] += .8 * np.clip(correction, -self.meta["target_scale"], self.meta["target_scale"])
+        return np.maximum(0, value)
 
     def save(self, path):
         self.validate()
